@@ -1,267 +1,225 @@
-import { getContext, setContext, untrack } from 'svelte';
-import { ConvexClient, type ConvexClientOptions } from 'convex/browser';
-import {
-	type FunctionReference,
-	type FunctionArgs,
-	type FunctionReturnType,
-	getFunctionName
-} from 'convex/server';
-import { convexToJson, type Value } from 'convex/values';
-import { BROWSER } from 'esm-env';
+// convex-svelte/src/lib/client.svelte.ts
+import { type FunctionReference, type FunctionArgs, type FunctionReturnType } from 'convex/server';
+import { type ConvexClientOptions, type OptimisticUpdate } from 'convex/browser';
+import { ConvexSvelteClient, type MutationOptions } from './client.js';
+import { useConvexClient as useContextClient, setConvexClient } from './context.js';
+import { useQueries, type RequestForQueries } from './use_queries.svelte.js';
 
-const _contextKey = '$$_convexClient';
+// Exports
+export { setConvexClient } from './context.js';
+export { usePaginatedQuery } from './use_paginated_query.svelte.js';
+export { useQueries, type RequestForQueries }; // Exported for parity with convex/react
+export const useConvexClient = useContextClient;
+export const useConvex = useContextClient;
 
-export const useConvexClient = (): ConvexClient => {
-	const client = getContext(_contextKey) as ConvexClient | undefined;
-	if (!client) {
-		throw new Error(
-			'No ConvexClient was found in Svelte context. Did you forget to call setupConvex() in a parent component?'
-		);
-	}
-	return client;
+// --- Types ---
+export type UseQueryOptions<Query extends FunctionReference<'query'>> = {
+	initialData?: FunctionReturnType<Query>;
+	keepPreviousData?: boolean;
 };
 
-export const setConvexClientContext = (client: ConvexClient): void => {
-	setContext(_contextKey, client);
+export type UseQueryResult<Query extends FunctionReference<'query'>> = {
+	data: FunctionReturnType<Query> | undefined;
+	error: Error | undefined;
+	isLoading: boolean;
+	isStale: boolean;
 };
 
 export const setupConvex = (url: string, options: ConvexClientOptions = {}) => {
 	if (!url || typeof url !== 'string') {
 		throw new Error('Expected string url property for setupConvex');
 	}
-	const optionsWithDefaults = { disabled: !BROWSER, ...options };
+	const client = new ConvexSvelteClient(url, options);
+	setConvexClient(client);
 
-	const client = new ConvexClient(url, optionsWithDefaults);
-	setConvexClientContext(client);
-	$effect(() => () => client.close());
+	$effect(() => {
+		return () => {
+			client.close();
+		};
+	});
 };
 
-// Internal sentinel for "skip" so we don't pass the literal string through everywhere
-const SKIP = Symbol('convex.useQuery.skip');
-type Skip = typeof SKIP;
+// --- Type Logic for useQuery ---
 
-type UseQueryOptions<Query extends FunctionReference<'query'>> = {
-	// Use this data and assume it is up to date (typically for SSR and hydration)
-	initialData?: FunctionReturnType<Query>;
-	// Instead of loading, render result from outdated args
-	keepPreviousData?: boolean;
-};
+// Helper type to check for empty objects (matches Convex's internal logic)
+type EmptyObject = Record<string, never>;
 
-type UseQueryReturn<Query extends FunctionReference<'query'>> =
-	| { data: undefined; error: undefined; isLoading: true; isStale: false }
-	| { data: undefined; error: Error; isLoading: false; isStale: boolean }
-	| { data: FunctionReturnType<Query>; error: undefined; isLoading: false; isStale: boolean };
+// Robust Argument Type:
+// 1. If Query has NO args: 'args' is optional (args?:).
+// 2. If Query HAS args: 'args' is required (args:).
+// 3. 'options' is always optional and comes last.
+type UseQueryArgs<Query extends FunctionReference<'query'>> = Query['_args'] extends EmptyObject
+	? [
+			args?: FunctionArgs<Query> | 'skip' | (() => FunctionArgs<Query> | 'skip'),
+			options?: UseQueryOptions<Query> | (() => UseQueryOptions<Query>)
+		]
+	: [
+			args: FunctionArgs<Query> | 'skip' | (() => FunctionArgs<Query> | 'skip'),
+			options?: UseQueryOptions<Query> | (() => UseQueryOptions<Query>)
+		];
 
-// Note that swapping out the current Convex client is not supported.
-/**
- * Subscribe to a Convex query and return a reactive query result object.
- * Pass reactive args object or a closure returning args to update args reactively.
- *
- * Supports React-style `"skip"` to avoid subscribing:
- *   useQuery(api.users.get, () => (isAuthed ? {} : 'skip'))
- *
- * @param query - a FunctionReference like `api.dir1.dir2.filename.func`.
- * @param args - Arguments object / closure, or the string `"skip"` (or a closure returning it).
- * @param options - UseQueryOptions like `initialData` and `keepPreviousData`.
- * @returns an object containing data, isLoading, error, and isStale.
- */
 export function useQuery<Query extends FunctionReference<'query'>>(
 	query: Query,
-	args: FunctionArgs<Query> | 'skip' | (() => FunctionArgs<Query> | 'skip') = {},
-	options: UseQueryOptions<Query> | (() => UseQueryOptions<Query>) = {}
-): UseQueryReturn<Query> {
-	const client = useConvexClient();
-	if (typeof query === 'string') {
-		throw new Error('Query must be a functionReference object, not a string');
-	}
+	...argsAndOptions: UseQueryArgs<Query>
+): UseQueryResult<Query> {
+	const [args, options] = argsAndOptions;
 
-	const state: {
-		result: FunctionReturnType<Query> | Error | undefined;
-		// The last result we actually received, if this query has ever received one.
-		lastResult: FunctionReturnType<Query> | Error | undefined;
-		// The args (query key) of the last result that was received.
-		argsForLastResult: FunctionArgs<Query> | Skip | undefined;
-		// If the args have never changed, fine to use initialData if provided.
-		haveArgsEverChanged: boolean;
-	} = $state({
-		result: parseOptions(options).initialData,
-		lastResult: undefined,
-		argsForLastResult: undefined,
-		haveArgsEverChanged: false
-	});
+	const results = useQueries(() => {
+		const valRaw = args === undefined ? {} : args;
+		const val = typeof valRaw === 'function' ? (valRaw as any)() : valRaw;
 
-	// When args change we need to unsubscribe to the old query and subscribe
-	// to the new one.
-	$effect(() => {
-		const argsObject = parseArgs(args);
-
-		// If skipped, don't create any subscription
-		if (argsObject === SKIP) {
-			// Clear transient result to mimic React: not loading, no data
-			state.result = undefined;
-			state.argsForLastResult = SKIP;
-			return;
+		if (val === 'skip') {
+			return {} as RequestForQueries;
 		}
 
-		const unsubscribe = client.onUpdate(
-			query,
-			argsObject,
-			(dataFromServer) => {
-				const copy = structuredClone(dataFromServer);
-				state.result = copy;
-				state.argsForLastResult = argsObject;
-				state.lastResult = copy;
-			},
-			(e: Error) => {
-				state.result = e;
-				state.argsForLastResult = argsObject;
-				const copy = structuredClone(e);
-				state.lastResult = copy;
+		return {
+			query: {
+				query: query,
+				args: val
 			}
-		);
-
-		// Cleanup on args change/unmount
-		return unsubscribe;
+		} as RequestForQueries;
 	});
 
-	/*
-	 ** staleness & args tracking **
-	 * Are the args (the query key) the same as the last args we received a result for?
-	 */
-	const currentArgs = $derived(parseArgs(args));
-	const initialArgs = parseArgs(args);
+	const queryResult = $derived.by(() => {
+		const result = results.query;
+		const currentOptions = typeof options === 'function' ? options() : options || {};
 
-	const sameArgsAsLastResult = $derived(
-		state.argsForLastResult !== undefined &&
-			currentArgs !== SKIP &&
-			state.argsForLastResult !== SKIP &&
-			jsonEqualArgs(
-				state.argsForLastResult as Record<string, Value>,
-				currentArgs as Record<string, Value>
-			)
-	);
+		const valRaw = args === undefined ? {} : args;
+		const val = typeof valRaw === 'function' ? (valRaw as any)() : valRaw;
+		const isSkipped = val === 'skip';
 
-	const staleAllowed = $derived(!!(parseOptions(options).keepPreviousData && state.lastResult));
-	const isSkipped = $derived(currentArgs === SKIP);
+		// Handle skipped queries
+		if (isSkipped) {
+			return {
+				data: undefined,
+				error: undefined,
+				isLoading: false,
+				isStale: false
+			};
+		}
 
-	// Once args change, move off of initialData.
-	$effect(() => {
-		if (!untrack(() => state.haveArgsEverChanged)) {
-			const curr = parseArgs(args);
-			if (!argsKeyEqual(initialArgs, curr)) {
-				state.haveArgsEverChanged = true;
-				const opts = parseOptions(options);
-				if (opts.initialData !== undefined) {
-					state.argsForLastResult = initialArgs === SKIP ? SKIP : $state.snapshot(initialArgs);
-					state.lastResult = opts.initialData;
-				}
+		if (result instanceof Error) {
+			return {
+				data: undefined,
+				error: result,
+				isLoading: false,
+				isStale: false
+			};
+		}
+
+		if (result === undefined) {
+			if (currentOptions.initialData !== undefined) {
+				return {
+					data: currentOptions.initialData,
+					error: undefined,
+					isLoading: false,
+					isStale: true
+				};
 			}
-		}
-	});
-
-	/*
-	 ** compute sync result **
-	 * Return value or undefined; never an error object.
-	 */
-	const syncResult: FunctionReturnType<Query> | undefined = $derived.by(() => {
-		if (isSkipped) return undefined;
-
-		const opts = parseOptions(options);
-		if (opts.initialData && !state.haveArgsEverChanged) {
-			return state.result;
+			return {
+				data: undefined,
+				error: undefined,
+				isLoading: true,
+				isStale: false
+			};
 		}
 
-		let value;
-		try {
-			value = client.disabled
-				? undefined
-				: client.client.localQueryResult(
-						getFunctionName(query),
-						currentArgs as Record<string, Value>
-					);
-		} catch (e) {
-			if (!(e instanceof Error)) {
-				console.error('threw non-Error instance', e);
-				throw e;
-			}
-			value = e;
-		}
-		// Touch reactive state.result so updates retrigger computations
-		state.result;
-		return value;
+		return {
+			data: result,
+			error: undefined,
+			isLoading: false,
+			isStale: false
+		};
 	});
 
-	const result = $derived.by(() => {
-		return syncResult !== undefined ? syncResult : staleAllowed ? state.lastResult : undefined;
-	});
-
-	const isStale = $derived(
-		!isSkipped &&
-			syncResult === undefined &&
-			staleAllowed &&
-			!sameArgsAsLastResult &&
-			result !== undefined
-	);
-
-	const data = $derived.by(() => {
-		if (result instanceof Error) return undefined;
-		return result;
-	});
-
-	const error = $derived.by(() => {
-		if (result instanceof Error) return result;
-		return undefined;
-	});
-
-	/*
-	 ** public shape **
-	 * This TypeScript cast promises data is not undefined if error and isLoading are checked first.
-	 */
+	// ✅ Return a getter object to preserve reactivity
 	return {
 		get data() {
-			return data;
-		},
-		get isLoading() {
-			return isSkipped ? false : error === undefined && data === undefined;
+			return queryResult.data;
 		},
 		get error() {
-			return error;
+			return queryResult.error;
+		},
+		get isLoading() {
+			return queryResult.isLoading;
 		},
 		get isStale() {
-			return isSkipped ? false : isStale;
+			return queryResult.isStale;
 		}
-	} as UseQueryReturn<Query>;
+	} as UseQueryResult<Query>;
 }
 
-/**
- *  args can be an object, "skip", or a closure returning either 
- **/
-function parseArgs(
-	args: Record<string, Value> | 'skip' | (() => Record<string, Value> | 'skip')
-): Record<string, Value> | Skip {
-	if (typeof args === 'function') {
-		args = args();
+// ... Mutations and Actions ...
+function assertNotAccidentalArgument(value: any) {
+	if (
+		typeof value === 'object' &&
+		value !== null &&
+		'bubbles' in value &&
+		'persist' in value &&
+		'isDefaultPrevented' in value
+	) {
+		throw new Error(
+			`Convex function called with SyntheticEvent object. Did you use a Convex function as an event handler directly? Wrap the function like \`() => myMutation()\`.`
+		);
 	}
-	if (args === 'skip') return SKIP;
-	return $state.snapshot(args);
 }
 
-// options can be an object or a closure
-function parseOptions<Query extends FunctionReference<'query'>>(
-	options: UseQueryOptions<Query> | (() => UseQueryOptions<Query>)
-): UseQueryOptions<Query> {
-	if (typeof options === 'function') {
-		options = options();
-	}
-	return $state.snapshot(options);
+export interface SvelteMutation<Mutation extends FunctionReference<'mutation'>> {
+	(
+		args: FunctionArgs<Mutation>,
+		options?: MutationOptions<FunctionArgs<Mutation>>
+	): Promise<FunctionReturnType<Mutation>>;
+	withOptimisticUpdate(
+		optimisticUpdate: OptimisticUpdate<FunctionArgs<Mutation>>
+	): SvelteMutation<Mutation>;
 }
 
-function jsonEqualArgs(a: Record<string, Value>, b: Record<string, Value>): boolean {
-	return JSON.stringify(convexToJson(a)) === JSON.stringify(convexToJson(b));
+export function useMutation<Mutation extends FunctionReference<'mutation'>>(
+	mutation: Mutation
+): SvelteMutation<Mutation> {
+	const client = useConvexClient();
+
+	const mutator = async (
+		args: FunctionArgs<Mutation>,
+		options?: MutationOptions<FunctionArgs<Mutation>>
+	) => {
+		assertNotAccidentalArgument(args);
+		return await client.mutation(mutation, args, options);
+	};
+
+	mutator.withOptimisticUpdate = (optimisticUpdate: OptimisticUpdate<FunctionArgs<Mutation>>) => {
+		const optimisticMutator = async (args: FunctionArgs<Mutation>) => {
+			assertNotAccidentalArgument(args);
+			return await client.mutation(mutation, args, { optimisticUpdate });
+		};
+		optimisticMutator.withOptimisticUpdate = mutator.withOptimisticUpdate;
+		return optimisticMutator as SvelteMutation<Mutation>;
+	};
+
+	return mutator as SvelteMutation<Mutation>;
 }
 
-function argsKeyEqual(a: Record<string, Value> | Skip, b: Record<string, Value> | Skip): boolean {
-	if (a === SKIP && b === SKIP) return true;
-	if (a === SKIP || b === SKIP) return false;
-	return jsonEqualArgs(a, b);
+export function useAction<Action extends FunctionReference<'action'>>(action: Action) {
+	const client = useConvexClient();
+	return async (args: FunctionArgs<Action>) => {
+		assertNotAccidentalArgument(args);
+		return await client.action(action, args);
+	};
+}
+
+export function useConvexConnectionState() {
+	const client = useConvexClient();
+	let state = $state(client.connectionState());
+
+	$effect(() => {
+		return client.subscribeToConnectionState((newState) => {
+			state = newState;
+		});
+	});
+
+	return {
+		get state() {
+			return state;
+		}
+	};
 }

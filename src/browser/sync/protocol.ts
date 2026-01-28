@@ -1,0 +1,332 @@
+import { type JSONValue, Base64 } from "convex/values";
+import { Long } from "./long.js";
+
+// Manually defined because we cannot import from internal server/authentication.js
+export type UserIdentityAttributes = {
+  tokenIdentifier: string;
+  [key: string]: any;
+};
+
+/**
+ * Shared schema
+ */
+
+export function u64ToLong(encoded: EncodedU64): U64 {
+  const integerBytes = Base64.toByteArray(encoded);
+  return Long.fromBytesLE(Array.from(integerBytes));
+}
+
+export function longToU64(raw: U64): EncodedU64 {
+  const integerBytes = new Uint8Array(raw.toBytesLE());
+  return Base64.fromByteArray(integerBytes);
+}
+
+export function parseServerMessage(
+  encoded: EncodedServerMessage,
+): WireServerMessage {
+  switch (encoded.type) {
+    case "FatalError":
+    case "AuthError":
+    case "ActionResponse":
+    case "TransitionChunk":
+    case "Ping": {
+      return { ...encoded };
+    }
+    case "MutationResponse": {
+      if (encoded.success) {
+        return { ...encoded, ts: u64ToLong(encoded.ts) };
+      } else {
+        return { ...encoded };
+      }
+    }
+    case "Transition": {
+      return {
+        ...encoded,
+        startVersion: {
+          ...encoded.startVersion,
+          ts: u64ToLong(encoded.startVersion.ts),
+        },
+        endVersion: {
+          ...encoded.endVersion,
+          ts: u64ToLong(encoded.endVersion.ts),
+        },
+      };
+    }
+    default: {
+      encoded satisfies never;
+    }
+  }
+  return undefined as never;
+}
+
+export function encodeClientMessage(
+  message: ClientMessage,
+): EncodedClientMessage {
+  switch (message.type) {
+    case "Authenticate":
+    case "ModifyQuerySet":
+    case "Mutation":
+    case "Action":
+    case "Event": {
+      return { ...message };
+    }
+    case "Connect": {
+      if (message.maxObservedTimestamp !== undefined) {
+        return {
+          ...message,
+          maxObservedTimestamp: longToU64(message.maxObservedTimestamp),
+        };
+      } else {
+        return { ...message, maxObservedTimestamp: undefined };
+      }
+    }
+    default: {
+      message satisfies never;
+    }
+  }
+  return undefined as never;
+}
+
+type U64 = Long;
+type EncodedU64 = string;
+
+/**
+ * Unique nonnegative integer identifying a single query.
+ */
+export type QueryId = number; // nonnegative int
+
+export type QuerySetVersion = number; // nonnegative int
+
+export type RequestId = number; // nonnegative int
+
+export type IdentityVersion = number; // nonnegative int
+
+export type QueryJournal = string | null;
+
+/**
+ * Client message schema
+ */
+
+type Connect = {
+  type: "Connect";
+  sessionId: string;
+  connectionCount: number;
+  lastCloseReason: string | null;
+  maxObservedTimestamp?: TS | undefined;
+  clientTs: number;
+};
+
+export type AddQuery = {
+  type: "Add";
+  queryId: QueryId;
+  udfPath: string;
+  args: JSONValue[];
+  journal?: QueryJournal | undefined;
+  componentPath?: string | undefined;
+};
+
+export type RemoveQuery = {
+  type: "Remove";
+  queryId: QueryId;
+};
+
+export type QuerySetModification = {
+  type: "ModifyQuerySet";
+  baseVersion: QuerySetVersion;
+  newVersion: QuerySetVersion;
+  modifications: (AddQuery | RemoveQuery)[];
+};
+
+export type MutationRequest = {
+  type: "Mutation";
+  requestId: RequestId;
+  udfPath: string;
+  args: JSONValue[];
+  componentPath?: string | undefined;
+};
+
+export type ActionRequest = {
+  type: "Action";
+  requestId: RequestId;
+  udfPath: string;
+  args: JSONValue[];
+  componentPath?: string | undefined;
+};
+
+export type AdminAuthentication = {
+  type: "Authenticate";
+  tokenType: "Admin";
+  value: string;
+  baseVersion: IdentityVersion;
+  impersonating?: UserIdentityAttributes | undefined;
+};
+
+export type Authenticate =
+  | AdminAuthentication
+  | {
+      type: "Authenticate";
+      tokenType: "User";
+      value: string;
+      baseVersion: IdentityVersion;
+    }
+  | {
+      type: "Authenticate";
+      tokenType: "None";
+      baseVersion: IdentityVersion;
+    };
+
+export type Event = {
+  type: "Event";
+  eventType: string;
+  event: any;
+};
+export type ClientMessage =
+  | Connect
+  | Authenticate
+  | QuerySetModification
+  | MutationRequest
+  | ActionRequest
+  | Event;
+
+type EncodedConnect = Omit<Connect, "maxObservedTimestamp"> & {
+  maxObservedTimestamp?: EncodedTS | undefined;
+};
+
+type EncodedClientMessage =
+  | EncodedConnect
+  | Authenticate
+  | QuerySetModification
+  | MutationRequest
+  | ActionRequest
+  | Event;
+
+/**
+ * Server message schema
+ */
+export type TS = U64;
+type EncodedTS = EncodedU64;
+type LogLines = string[];
+
+export type StateVersion = {
+  querySet: QuerySetVersion;
+  ts: TS;
+  identity: IdentityVersion;
+};
+type EncodedStateVersion = Omit<StateVersion, "ts"> & { ts: EncodedTS };
+
+type StateModification =
+  | {
+      type: "QueryUpdated";
+      queryId: QueryId;
+      value: JSONValue;
+      logLines: LogLines;
+      journal: QueryJournal;
+    }
+  | {
+      type: "QueryFailed";
+      queryId: QueryId;
+      errorMessage: string;
+      logLines: LogLines;
+      errorData: JSONValue;
+      journal: QueryJournal;
+    }
+  | {
+      type: "QueryRemoved";
+      queryId: QueryId;
+    };
+
+export type Transition = {
+  type: "Transition";
+  startVersion: StateVersion;
+  endVersion: StateVersion;
+  modifications: StateModification[];
+  clientClockSkew?: number;
+  serverTs?: number;
+};
+
+export type TransitionChunk = {
+  type: "TransitionChunk";
+  chunk: string;
+  partNumber: number;
+  totalParts: number;
+  transitionId: string;
+};
+
+type MutationSuccess = {
+  type: "MutationResponse";
+  requestId: RequestId;
+  success: true;
+  result: JSONValue;
+  ts: TS;
+  logLines: LogLines;
+};
+type MutationFailed = {
+  type: "MutationResponse";
+  requestId: RequestId;
+  success: false;
+  result: string;
+  logLines: LogLines;
+  errorData?: JSONValue;
+};
+export type MutationResponse = MutationSuccess | MutationFailed;
+type ActionSuccess = {
+  type: "ActionResponse";
+  requestId: RequestId;
+  success: true;
+  result: JSONValue;
+  logLines: LogLines;
+};
+type ActionFailed = {
+  type: "ActionResponse";
+  requestId: RequestId;
+  success: false;
+  result: string;
+  logLines: LogLines;
+  errorData?: JSONValue;
+};
+export type ActionResponse = ActionSuccess | ActionFailed;
+export type AuthError = {
+  type: "AuthError";
+  error: string;
+  baseVersion: IdentityVersion;
+  authUpdateAttempted: boolean;
+};
+type FatalError = {
+  type: "FatalError";
+  error: string;
+};
+type Ping = {
+  type: "Ping";
+};
+
+export type ServerMessage =
+  | Transition
+  | MutationResponse
+  | ActionResponse
+  | FatalError
+  | AuthError;
+
+export type WireServerMessage =
+  | Transition
+  | TransitionChunk
+  | MutationResponse
+  | ActionResponse
+  | FatalError
+  | AuthError
+  | Ping;
+
+type EncodedTransition = Omit<Transition, "startVersion" | "endVersion"> & {
+  startVersion: EncodedStateVersion;
+  endVersion: EncodedStateVersion;
+};
+type EncodedMutationSuccess = Omit<MutationSuccess, "ts"> & { ts: EncodedTS };
+type EncodedMutationResponse = MutationFailed | EncodedMutationSuccess;
+
+type EncodedServerMessage =
+  | EncodedTransition
+  | TransitionChunk
+  | EncodedMutationResponse
+  | ActionResponse
+  | FatalError
+  | AuthError
+  | Ping;
